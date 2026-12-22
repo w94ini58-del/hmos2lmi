@@ -1,0 +1,71 @@
+name: kernel-lmi-325
+
+# Build the Linux 4.19.325 lmi kernel (LineageOS sm8250 tree, the upstream of the
+# 4.19.325-cip135-st19 kernel the device actually runs) with KPROBES=y and
+# EROFS=y.  This removes both hard blockers of the 4.19.81 attempt:
+#   * the device rootfs (/ , /system_ext, /vendor, /odm) is EROFS
+#   * hmos_compat.ko needs register_kprobe(), and stock has CONFIG_KPROBES=n
+# Nothing is flashed: the artifact is for `fastboot boot`.
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/kernel-lmi-325.yml'
+      - 'build/build_lmi325_ci.sh'
+      - 'kernel/configs/hmos-lmi-419325.fragment'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
+          df -h /
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
+            cpio rsync zstd python3
+
+      - name: Fetch kernel source (LineageOS sm8250, lineage-24.0 = Linux 4.19.325)
+        run: |
+          git clone --depth 1 -b lineage-24.0 \
+            https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git "$RUNNER_TEMP/kernel"
+          head -4 "$RUNNER_TEMP/kernel/Makefile"
+          ls "$RUNNER_TEMP/kernel/fs/erofs" | head -5
+
+      - name: Build Image (KPROBES=y, EROFS=y)
+        run: bash build/build_lmi325_ci.sh
+
+      - name: Package
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lmi-kernel-4.19.325-kprobes
+          path: artifacts/
+          if-no-files-found: error
+
+      - name: Publish release (public download without auth)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kernel-4.19.325-kprobes-r${{ github.run_number }}
+          name: lmi 4.19.325 kprobes+erofs (run ${{ github.run_number }})
+          body: |
+            Kernel 4.19.325 for Redmi K30 Pro (lmi), built from
+            LineageOS/android_kernel_xiaomi_sm8250 @ lineage-24.0 with
+            CONFIG_KPROBES=y, CONFIG_KPROBE_EVENTS=y, CONFIG_EROFS_FS=y,
+            CONFIG_MODVERSIONS=y, CONFIG_KALLSYMS_ALL=y.
+          files: artifacts/*
