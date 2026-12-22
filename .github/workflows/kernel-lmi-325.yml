@@ -45,7 +45,22 @@ jobs:
       - name: Build Image (KPROBES=y, EROFS=y)
         run: bash build/build_lmi325_ci.sh
 
+      - name: Publish failure log to summary
+        if: failure()
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 150 build.log >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no build.log" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+
       - name: Package
+        if: success()
         run: |
           cd artifacts
           sha256sum * > SHA256SUMS.txt
@@ -53,12 +68,14 @@ jobs:
           ls -lh
 
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: lmi-kernel-4.19.325-kprobes
           path: artifacts/
           if-no-files-found: error
 
       - name: Publish release (public download without auth)
+        if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: kernel-4.19.325-kprobes-r${{ github.run_number }}
