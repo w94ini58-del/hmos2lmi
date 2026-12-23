@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'build/build_lmi325_ci.sh'
+      - 'build/patch_source_tree.sh'
       - 'kernel/configs/hmos-lmi-419325.fragment'
       - 'kernel/hmos_compat/hmos_compat.c'
       - '.github/workflows/kernel-lmi-325.yml'
@@ -22,8 +23,9 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libelf-dev rsync
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libelf-dev qemu-system-arm
           aarch64-linux-gnu-gcc --version | head -1
+          qemu-system-aarch64 --version | head -1
 
       - name: Fetch LineageOS sm8250 kernel source (4.19.325, lineage-24.0)
         run: |
@@ -46,7 +48,26 @@ jobs:
           ART: ${{ github.workspace }}/artifacts
         run: |
           bash build/build_lmi325_ci.sh 2>&1 | tee build.log
-          echo "exit=$?"
+
+      - name: Assert vermagic matches stock lmi kernel
+        if: success()
+        run: |
+          strings artifacts/Image-4.19.325-lmi-kprobes | grep -m1 'SMP preempt mod_unload' > vm.txt
+          cat vm.txt
+          grep -q '4.19.325-cip135-st19-fuzhi-20260913-g33d88af64048' vm.txt \
+            || { echo '::error::vermagic does not match stock lmi kernel'; exit 1; }
+
+      - name: QEMU smoke boot (proves the Image is a bootable aarch64 kernel)
+        if: success()
+        run: |
+          set +e
+          timeout 90 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 2 -m 1024 -nographic \
+            -kernel artifacts/Image-4.19.325-lmi-kprobes \
+            -append 'console=ttyAMA0 earlycon panic=1' > qemu.log 2>&1
+          echo "--- qemu.log head ---"; head -40 qemu.log
+          grep -m1 'Linux version 4.19.325-cip135-st19' qemu.log \
+            || { echo '::error::kernel did not reach start_kernel in QEMU'; exit 1; }
+          echo 'QEMU smoke boot: reached start_kernel'
 
       - name: Build summary
         if: always()
@@ -54,7 +75,11 @@ jobs:
           {
             echo '### build.log tail'
             echo '```'
-            tail -80 build.log 2>/dev/null || echo 'no build.log'
+            tail -60 build.log 2>/dev/null || echo 'no build.log'
+            echo '```'
+            echo '### qemu.log tail'
+            echo '```'
+            tail -30 qemu.log 2>/dev/null || echo 'no qemu.log'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -67,6 +92,7 @@ jobs:
           cp artifacts/System.map dist/ || true
           cp artifacts/kernel.config dist/ || true
           [ -f artifacts/hmos_compat.ko ] && cp artifacts/hmos_compat.ko dist/ || true
+          cp qemu.log dist/qemu-smoke.log 2>/dev/null || true
           (cd dist && sha256sum * > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
@@ -86,5 +112,6 @@ jobs:
           name: lmi 4.19.325 kprobes kernel (run ${{ github.run_number }})
           body: |
             Auto-built from ${{ github.sha }} on ubuntu-22.04.
-            Kernel: 4.19.325 + KPROBES + EROFS (config: kona-perf + sm8250-common + lmi + fragment).
+            Kernel 4.19.325 + KPROBES + EROFS, release string pinned to the stock lmi vermagic
+            (`4.19.325-cip135-st19-fuzhi-20260913-g33d88af64048`), QEMU smoke-booted.
           files: dist/*
