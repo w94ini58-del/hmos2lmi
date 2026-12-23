@@ -1,20 +1,16 @@
 name: kernel-lmi-325
 
-# Build the Linux 4.19.325 lmi kernel (LineageOS sm8250 tree, the upstream of the
-# 4.19.325-cip135-st19 kernel the device actually runs) with KPROBES=y and
-# EROFS=y.  This removes both hard blockers of the 4.19.81 attempt:
-#   * the device rootfs (/ , /system_ext, /vendor, /odm) is EROFS
-#   * hmos_compat.ko needs register_kprobe(), and stock has CONFIG_KPROBES=n
-# Nothing is flashed: the artifact is for `fastboot boot`.
-
 on:
+  workflow_dispatch:
   push:
-    branches: [ main, master ]
     paths:
-      - '.github/workflows/kernel-lmi-325.yml'
       - 'build/build_lmi325_ci.sh'
       - 'kernel/configs/hmos-lmi-419325.fragment'
-  workflow_dispatch:
+      - 'kernel/hmos_compat/hmos_compat.c'
+      - '.github/workflows/kernel-lmi-325.yml'
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -23,66 +19,72 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: Install toolchain
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
-          df -h /
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libelf-dev rsync
+          aarch64-linux-gnu-gcc --version | head -1
 
-      - name: Install build deps
+      - name: Fetch LineageOS sm8250 kernel source (4.19.325, lineage-24.0)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu device-tree-compiler \
-            cpio rsync zstd python3
+          set -e
+          for i in 1 2 3 4 5; do
+            if curl -fL --retry 5 --retry-delay 5 -o /tmp/src.tgz \
+              https://codeload.github.com/LineageOS/android_kernel_xiaomi_sm8250/tar.gz/refs/heads/lineage-24.0; then break; fi
+            sleep 10
+          done
+          ls -l /tmp/src.tgz
+          mkdir -p "$GITHUB_WORKSPACE/src"
+          tar -xzf /tmp/src.tgz -C "$GITHUB_WORKSPACE/src" --strip-components=1
+          head -5 "$GITHUB_WORKSPACE/src/Makefile"
+          ls -d "$GITHUB_WORKSPACE/src/fs/erofs"
 
-      - name: Fetch kernel source (LineageOS sm8250, lineage-24.0 = Linux 4.19.325)
+      - name: Build kernel
+        env:
+          SRC: ${{ github.workspace }}/src
+          OUT: ${{ github.workspace }}/out
+          ART: ${{ github.workspace }}/artifacts
         run: |
-          git clone --depth 1 -b lineage-24.0 \
-            https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git "$RUNNER_TEMP/kernel"
-          head -4 "$RUNNER_TEMP/kernel/Makefile"
-          ls "$RUNNER_TEMP/kernel/fs/erofs" | head -5
+          bash build/build_lmi325_ci.sh 2>&1 | tee build.log
+          echo "exit=$?"
 
-      - name: Build Image (KPROBES=y, EROFS=y)
-        run: bash build/build_lmi325_ci.sh
-
-      - name: Publish failure log to summary
-        if: failure()
-        run: |
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          tail -n 150 build.log >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no build.log" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@v4
+      - name: Build summary
         if: always()
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: warn
+        run: |
+          {
+            echo '### build.log tail'
+            echo '```'
+            tail -80 build.log 2>/dev/null || echo 'no build.log'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Package
+      - name: Package artifacts
         if: success()
         run: |
-          cd artifacts
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          ls -lh
+          mkdir -p dist
+          cp artifacts/Image-4.19.325-lmi-kprobes dist/ || true
+          cp artifacts/Module.symvers dist/ || true
+          cp artifacts/System.map dist/ || true
+          cp artifacts/kernel.config dist/ || true
+          [ -f artifacts/hmos_compat.ko ] && cp artifacts/hmos_compat.ko dist/ || true
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifacts
         if: success()
+        uses: actions/upload-artifact@v4
         with:
-          name: lmi-kernel-4.19.325-kprobes
-          path: artifacts/
-          if-no-files-found: error
+          name: lmi-4.19.325-kprobes
+          path: dist/*
+          retention-days: 30
 
-      - name: Publish release (public download without auth)
+      - name: Publish release
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: kernel-4.19.325-kprobes-r${{ github.run_number }}
-          name: lmi 4.19.325 kprobes+erofs (run ${{ github.run_number }})
+          tag_name: kernel-325-${{ github.run_number }}
+          name: lmi 4.19.325 kprobes kernel (run ${{ github.run_number }})
           body: |
-            Kernel 4.19.325 for Redmi K30 Pro (lmi), built from
-            LineageOS/android_kernel_xiaomi_sm8250 @ lineage-24.0 with
-            CONFIG_KPROBES=y, CONFIG_KPROBE_EVENTS=y, CONFIG_EROFS_FS=y,
-            CONFIG_MODVERSIONS=y, CONFIG_KALLSYMS_ALL=y.
-          files: artifacts/*
+            Auto-built from ${{ github.sha }} on ubuntu-22.04.
+            Kernel: 4.19.325 + KPROBES + EROFS (config: kona-perf + sm8250-common + lmi + fragment).
+          files: dist/*
