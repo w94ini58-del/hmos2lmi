@@ -3,7 +3,7 @@
 usage: verify_image_set.py <file.tar.zst>
 exit code 0 = all members match
 """
-import hashlib, json, subprocess, sys, tarfile
+import hashlib, json, os, subprocess, sys, tarfile
 
 ZSTD = os.environ.get("ZSTD", "/home/user/hmos2lmi/tools/bin/zstd")
 
